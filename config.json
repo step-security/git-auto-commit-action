@@ -5,8 +5,13 @@
   "action_type": "node",
   "upstream": {
     "repository": "stefanzweifel/git-auto-commit-action",
-    "synced_tag": "v7.2.0",
-    "synced_commit": "4a55954c782fc1ea30b9056cd3e7a2b40ca8887d",
+    "synced_tag": "v7.3.1",
+    "synced_commit": "ba8f12b1ba51822476f48735ae8e6308bd9f8be6",
     "archived": false
+  },
+  "build": {
+    "package_manager": "npm@11.19.1",
+    "node_version": "24",
+    "script": "build"
   }
 }
