@@ -42,6 +42,7 @@ setup() {
     export INPUT_DISABLE_GLOBBING=false
     export INPUT_CREATE_BRANCH=false
     export INPUT_DISABLE_PULL_REQUEST_TARGET_TRIGGER_WARNING=false
+    export INPUT_ALLOW_NEW_GITLINKS=false
     export INPUT_INTERNAL_GIT_BINARY=git
     export INPUT_BEFORE_ADD_HOOK=""
     export INPUT_AFTER_ADD_HOOK=""
@@ -217,6 +218,33 @@ cat_github_output() {
     run cat_github_output
     assert_line "changes_detected=true"
     refute_line -e "commit_hash=[0-9a-f]{40}$"
+}
+
+@test "It commits a merge that has no file changes when skip_dirty_check is true" {
+    git checkout -q -b other
+    touch "${FAKE_LOCAL_REPOSITORY}"/other-file.txt
+    git add .
+    git commit -q -m "Other"
+    git checkout -q "${FAKE_DEFAULT_BRANCH}"
+
+    # Merge without changing any file and leave the merge uncommitted
+    git merge --strategy=ours --no-commit other
+    assert [ -e .git/MERGE_HEAD ]
+
+    INPUT_SKIP_DIRTY_CHECK=true
+
+    run git_auto_commit
+
+    assert_success
+
+    # The merge commit has both parents
+    run git rev-list --parents -n 1 HEAD
+    assert_equal "$(echo "$output" | wc -w)" 3
+
+    run git rev-parse HEAD
+    local_sha=$output
+    run git rev-parse "origin/${FAKE_DEFAULT_BRANCH}"
+    assert_equal "$output" "$local_sha"
 }
 
 @test "It applies INPUT_ADD_OPTIONS when adding files" {
@@ -1131,7 +1159,142 @@ END
     run git_auto_commit
 
     assert_failure;
-    assert_line "::error::Not a git repository. Please make sure to run this action in a git repository. Adjust the `repository` input if necessary."
+    assert_line "::error::Not a git repository. Please make sure to run this action in a git repository. Adjust the \`repository\` input if necessary."
+}
+
+@test "It does not treat the error message for a missing git repository as a shell command" {
+    INPUT_REPOSITORY="${FAKE_FOLDER_WITHOUT_GIT_REPO}"
+
+    mkdir "${INPUT_REPOSITORY}"
+
+    run git_auto_commit
+
+    assert_failure;
+    refute_output --partial "command not found"
+}
+
+@test "It exits with error message if the repository input points to a non-existing directory" {
+    INPUT_REPOSITORY="${FAKE_FOLDER_WITHOUT_GIT_REPO}/does-not-exist"
+
+    run git_auto_commit
+
+    assert_failure;
+}
+
+@test "It commits and pushes changes in a git submodule" {
+    FAKE_SUPERPROJECT="${BATS_TEST_DIRNAME}/tests_superproject"
+    rm -rf "${FAKE_SUPERPROJECT}"
+    git init --quiet "${FAKE_SUPERPROJECT}"
+    cd "${FAKE_SUPERPROJECT}"
+    git -c protocol.file.allow=always submodule add --quiet "${FAKE_REMOTE}" posts
+    git commit --quiet -m "Add submodule"
+
+    # In a submodule `.git` is a file pointing to the superproject's `.git/modules` directory
+    assert [ -f "${FAKE_SUPERPROJECT}/posts/.git" ]
+    assert [ ! -d "${FAKE_SUPERPROJECT}/posts/.git" ]
+
+    cd "${FAKE_SUPERPROJECT}/posts"
+    git checkout --quiet "${FAKE_DEFAULT_BRANCH}"
+    cd "${FAKE_SUPERPROJECT}"
+
+    INPUT_REPOSITORY="${FAKE_SUPERPROJECT}/posts"
+    touch "${INPUT_REPOSITORY}"/new-file-{1,2,3}.txt
+
+    run git_auto_commit
+
+    assert_success
+    refute_output --partial "Not a git repository"
+    assert_line "::debug::Repository found."
+
+    run cat_github_output
+    assert_line "changes_detected=true"
+    assert_line -e "commit_hash=[0-9a-f]{40}$"
+
+    # The commit has been pushed to the submodule's remote
+    run git --git-dir="${FAKE_REMOTE}" log -n 1 --pretty=%s
+    assert_output "Commit Message"
+
+    run git --git-dir="${FAKE_REMOTE}" ls-tree --name-only -r "${FAKE_DEFAULT_BRANCH}"
+    assert_line "new-file-1.txt"
+
+    rm -rf "${FAKE_SUPERPROJECT}"
+}
+
+@test "It uses a relative path to a git submodule as repository" {
+    FAKE_SUPERPROJECT="${BATS_TEST_DIRNAME}/tests_superproject"
+    rm -rf "${FAKE_SUPERPROJECT}"
+    git init --quiet "${FAKE_SUPERPROJECT}"
+    cd "${FAKE_SUPERPROJECT}"
+    git -c protocol.file.allow=always submodule add --quiet "${FAKE_REMOTE}" posts
+    git commit --quiet -m "Add submodule"
+    git -C posts checkout --quiet "${FAKE_DEFAULT_BRANCH}"
+
+    INPUT_REPOSITORY="posts"
+    touch "${FAKE_SUPERPROJECT}"/posts/new-file-{1,2,3}.txt
+
+    run git_auto_commit
+
+    assert_success
+    assert_line "::debug::Repository found."
+
+    run git --git-dir="${FAKE_REMOTE}" ls-tree --name-only -r "${FAKE_DEFAULT_BRANCH}"
+    assert_line "new-file-1.txt"
+
+    rm -rf "${FAKE_SUPERPROJECT}"
+    INPUT_REPOSITORY="${FAKE_LOCAL_REPOSITORY}"
+}
+
+@test "It accepts a repository whose .git is a file pointing to a separate git directory" {
+    SEPARATE_GIT_DIR="${BATS_TEST_DIRNAME}/tests_separate_git_dir"
+    WORK_TREE="${BATS_TEST_DIRNAME}/tests_separate_work_tree"
+    rm -rf "${SEPARATE_GIT_DIR}" "${WORK_TREE}"
+
+    git clone --quiet --separate-git-dir="${SEPARATE_GIT_DIR}" "${FAKE_REMOTE}" "${WORK_TREE}"
+
+    assert [ -f "${WORK_TREE}/.git" ]
+
+    INPUT_REPOSITORY="${WORK_TREE}"
+    touch "${WORK_TREE}"/new-file-{1,2,3}.txt
+
+    run git_auto_commit
+
+    assert_success
+    assert_line "::debug::Repository found."
+
+    run cat_github_output
+    assert_line "changes_detected=true"
+
+    run git --git-dir="${FAKE_REMOTE}" ls-tree --name-only -r "${FAKE_DEFAULT_BRANCH}"
+    assert_line "new-file-1.txt"
+
+    rm -rf "${SEPARATE_GIT_DIR}" "${WORK_TREE}"
+    INPUT_REPOSITORY="${FAKE_LOCAL_REPOSITORY}"
+}
+
+@test "It accepts a linked git worktree as repository" {
+    WORKTREE="${BATS_TEST_DIRNAME}/tests_linked_worktree"
+    rm -rf "${WORKTREE}"
+
+    cd "${FAKE_LOCAL_REPOSITORY}"
+    git worktree add --quiet -b worktree-branch "${WORKTREE}"
+
+    assert [ -f "${WORKTREE}/.git" ]
+
+    INPUT_REPOSITORY="${WORKTREE}"
+    INPUT_BRANCH="worktree-branch"
+    touch "${WORKTREE}"/new-file-{1,2,3}.txt
+
+    run git_auto_commit
+
+    assert_success
+    assert_line "::debug::Repository found."
+
+    run git --git-dir="${FAKE_REMOTE}" ls-tree --name-only -r worktree-branch
+    assert_line "new-file-1.txt"
+
+    cd "${FAKE_LOCAL_REPOSITORY}"
+    git worktree remove --force "${WORKTREE}"
+    INPUT_REPOSITORY="${FAKE_LOCAL_REPOSITORY}"
 }
 
 @test "It detects if the repository is in a detached state and logs a warning" {
@@ -1761,4 +1924,103 @@ END
 
     run git -C "${FAKE_LOCAL_REPOSITORY}" log -1 --pretty=%B
     assert_line "message rewritten by hook"
+}
+
+_create_nested_repository() {
+    local path=${1}
+    git init --quiet "${path}"
+    git -C "${path}" commit --quiet --allow-empty -m "Nested commit"
+}
+
+@test "It refuses to commit a directory containing a nested git repository" {
+    touch "${FAKE_LOCAL_REPOSITORY}"/new-file-1.txt
+    _create_nested_repository "${FAKE_LOCAL_REPOSITORY}/nested-repo"
+
+    run git_auto_commit
+
+    assert_failure
+    assert_line --partial "::error::Refusing to commit new gitlink(s): nested-repo."
+
+    run cat_github_output
+    refute_line -e "commit_hash=[0-9a-f]{40}$"
+
+    # Nothing has been pushed to the remote
+    run git --git-dir="${FAKE_REMOTE}" log -n 1 --pretty=%s
+    assert_output "Init Remote Repository"
+}
+
+@test "It lists every new gitlink in the error message" {
+    _create_nested_repository "${FAKE_LOCAL_REPOSITORY}/nested-a"
+    _create_nested_repository "${FAKE_LOCAL_REPOSITORY}/nested-b"
+
+    run git_auto_commit
+
+    assert_failure
+    assert_line --partial "::error::Refusing to commit new gitlink(s): nested-a, nested-b."
+}
+
+@test "It refuses to commit a gitlink that replaces an existing file" {
+    rm "${FAKE_LOCAL_REPOSITORY}"/remote-files1.txt
+    _create_nested_repository "${FAKE_LOCAL_REPOSITORY}/remote-files1.txt"
+
+    run git_auto_commit
+
+    assert_failure
+    assert_line --partial "::error::Refusing to commit new gitlink(s): remote-files1.txt."
+}
+
+@test "It refuses to commit a nested git repository when skip_dirty_check is true" {
+    INPUT_SKIP_DIRTY_CHECK=true
+    _create_nested_repository "${FAKE_LOCAL_REPOSITORY}/nested-repo"
+
+    run git_auto_commit
+
+    assert_failure
+    assert_line --partial "::error::Refusing to commit new gitlink(s): nested-repo."
+}
+
+@test "It commits when a nested git repository is outside of file_pattern" {
+    INPUT_FILE_PATTERN="*.txt"
+    touch "${FAKE_LOCAL_REPOSITORY}"/new-file-1.txt
+    _create_nested_repository "${FAKE_LOCAL_REPOSITORY}/nested-repo"
+
+    run git_auto_commit
+
+    assert_success
+    assert_line "::debug::No new gitlinks staged."
+
+    run git --git-dir="${FAKE_REMOTE}" ls-tree --name-only -r "${FAKE_DEFAULT_BRANCH}"
+    assert_line "new-file-1.txt"
+    refute_line "nested-repo"
+}
+
+@test "It commits a nested git repository as a gitlink when allow_new_gitlinks is true" {
+    INPUT_ALLOW_NEW_GITLINKS=true
+    _create_nested_repository "${FAKE_LOCAL_REPOSITORY}/nested-repo"
+
+    run git_auto_commit
+
+    assert_success
+    assert_line "::debug::allow_new_gitlinks is true. Skipping gitlink check."
+
+    run git --git-dir="${FAKE_REMOTE}" ls-tree "${FAKE_DEFAULT_BRANCH}" nested-repo
+    assert_output -e "^160000 commit [0-9a-f]{40}"$'\t'"nested-repo$"
+}
+
+@test "It commits an update to an existing submodule" {
+    cd "${FAKE_LOCAL_REPOSITORY}"
+    git -c protocol.file.allow=always submodule add --quiet "${FAKE_REMOTE}" sub
+    git commit --quiet -m "Add submodule"
+    git push --quiet origin "${FAKE_DEFAULT_BRANCH}"
+
+    git -C sub commit --quiet --allow-empty -m "Bump submodule"
+    NEW_SUBMODULE_SHA=$(git -C sub rev-parse HEAD)
+
+    run git_auto_commit
+
+    assert_success
+    assert_line "::debug::No new gitlinks staged."
+
+    run git --git-dir="${FAKE_REMOTE}" rev-parse "${FAKE_DEFAULT_BRANCH}:sub"
+    assert_output "${NEW_SUBMODULE_SHA}"
 }
